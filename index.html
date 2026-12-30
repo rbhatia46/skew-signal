@@ -23,6 +23,9 @@ ol{padding-left:20px;margin:6px 0}li{margin:4px 0}
 <div style="margin-top:10px"><button class="p" onclick="refresh()">Refresh now</button><div style="margin-top:8px"><button onclick="refresh(true)" class="mut">Unlock &amp; recompute</button></div></div>
 <div class="mut" id="asof" style="margin-top:6px"></div></div>
 
+<div class="card"><b>Binance flow check</b> <span class="mut">(separate from the skew signal)</span>
+<div style="font-size:22px;font-weight:800;margin-top:4px" id="fstat">…</div><div class="mut" id="fwhy"></div></div>
+
 <div class="card"><div class="mut">Size (lots per leg)</div><input id="lots" type="number" inputmode="numeric" min="1" value="300" oninput="saveLots();render()">
 <div class="mut" id="btc"></div></div>
 
@@ -38,7 +41,7 @@ ol{padding-left:20px;margin:6px 0}li{margin:4px 0}
 <li><b>SKIP</b> → nothing to do.</li>
 <li><b>TRADE</b> → place the 2 orders, <b>wing (BUY) first</b>, within ~10 minutes.</li>
 <li>Check 2 positions exist. Hold to expiry (17:30 IST). Do not close early.</li></ol>
-<div class="mut">Rule: compare the put 1,000 below ATM with the call 1,000 above. If one costs more than 1.5× the other, sell that expensive option and buy the one 1,000 further out (credit spread). Otherwise skip.</div></div>
+<div class="mut">Rule: compare the put 1,000 below ATM with the call 1,000 above. If one costs more than 1.5× the other, sell that expensive option and buy the one 1,000 further out (credit spread). Otherwise skip.<br><b>Flow filter:</b> even when skew says trade, SKIP if Binance BTC-perp taker flow over the last 4h is beyond ±0.13 (one side dominating), or if the flow check cannot load.</div></div>
 
 <script>
 // ==SIGNAL-START==
@@ -48,7 +51,17 @@ const pad=n=>String(n).padStart(2,"0");
 const ddmmyy=ms=>{const d=new Date(ms+19800000);return pad(d.getUTCDate())+pad(d.getUTCMonth()+1)+String(d.getUTCFullYear()).slice(2)};
 function q(t){const o=(t&&t.quotes)||{};const b=+o.best_bid||0,a=+o.best_ask||0;return{b,a,mid:(b>0&&a>0)?(a+b)/2:null,spr:(b>0&&a>0)?(a-b)/((a+b)/2):null}}
 async function tick(sym){try{return await jget("/v2/tickers/"+sym)}catch(e){return null}}
+// Flow filter (added 30 Dec 2026): mean of ln(taker buy/sell ratio) over the 48 completed 5-min Binance BTCUSDT-perp bars in the 4h before 13:00 IST.
+// Backtest Apr 2024-Dec 2026: skipping when |flow| > 0.13 removed 4 of C's 5 losses over $1k; net $17.2k -> $21.9k, max DD $4.8k -> $2.5k (4 BTC).
+const FLOWMAX=0.13, BN="https://fapi.binance.com";
+async function flow4h(nowMs){
+  const t0=Math.floor(nowMs/300000)*300000, r=await fetch(`${BN}/futures/data/takerlongshortRatio?symbol=BTCUSDT&period=5m&limit=60`), a=await r.json();
+  if(!Array.isArray(a))throw new Error(JSON.stringify(a).slice(0,120));
+  const x=a.filter(o=>o.timestamp>=t0-4*3600000&&o.timestamp<=t0-300000&&+o.buySellRatio>0);
+  if(x.length<44)throw new Error(`only ${x.length}/48 bars`);
+  return x.reduce((s,o)=>s+Math.log(+o.buySellRatio),0)/x.length}
 async function computeSignal(nowMs){
+  let flow=null,flowErr=null; const fp=flow4h(nowMs).then(v=>flow=v).catch(e=>flowErr=String(e.message||e));
   const ist=new Date(nowMs+19800000), exp=ddmmyy(nowMs), endSec=Math.floor(nowMs/60000)*60;
   let c=await jget(`/v2/history/candles?resolution=1m&symbol=BTCUSD&start=${endSec-30*60}&end=${endSec}`);
   c=c.filter(x=>x.time<endSec).sort((a,b)=>a.time-b.time);
@@ -57,7 +70,7 @@ async function computeSignal(nowMs){
   const expiryMs=Date.UTC(ist.getUTCFullYear(),ist.getUTCMonth(),ist.getUTCDate(),12,0,0), mins=(expiryMs-nowMs)/60000;
   const S={c:`C-BTC-${atm+X}-${exp}`,p:`P-BTC-${atm-X}-${exp}`,cw:`C-BTC-${atm+X+W}-${exp}`,pw:`P-BTC-${atm-X-W}-${exp}`};
   const k=Object.keys(S),r=await Promise.all(k.map(x=>tick(S[x]))),T={};k.forEach((x,i)=>T[x]=q(r[i]));
-  const base={spot,atm,mins,candleAge,exp,callMid:T.c.mid,putMid:T.p.mid};
+  await fp; const base={spot,atm,mins,candleAge,exp,callMid:T.c.mid,putMid:T.p.mid,flow,flowErr};
   if(mins<=0)return{...base,go:false,why:"today's options have expired (after 17:30 IST)"};
   if(T.c.mid==null||T.p.mid==null)return{...base,go:false,why:"no quotes for the ±1,000 options"};
   const ratio=T.p.mid/T.c.mid; let side=null;
@@ -69,6 +82,8 @@ async function computeSignal(nowMs){
   if(sh.spr!=null&&sh.spr>MAXSPREAD)return{...base,ratio,side,go:false,why:"short option bid/ask too wide"};
   const credit=sh.mid-wg.a;
   if(credit<=0)return{...base,ratio,side,go:false,why:"net credit after wing ≤ 0"};
+  if(flowErr)return{...base,ratio,side,go:false,src:"binance-down",why:`Binance flow check failed (${flowErr}) — rule: no flow check, no trade. Tap Unlock & recompute to retry before 13:15.`};
+  if(Math.abs(flow)>FLOWMAX)return{...base,ratio,side,go:false,src:"binance-flow",why:`skew says sell the ${side} spread, BUT futures flow was one-sided over the last 4h (${flow>0?"buyers":"sellers"} dominant, ${flow.toFixed(3)}, limit ±${FLOWMAX}) — SKIP`};
   return{...base,ratio,side,go:true,why:`${side==="put"?"puts":"calls"} are ${(side==="put"?ratio:1/ratio).toFixed(2)}× the other side — sell the ${side} spread`,
          shortSym,wingSym,shortMid:sh.mid,wingAsk:wg.a,credit,maxLoss:W-credit};
 }
@@ -95,8 +110,14 @@ function render(){
   if(ERR){$("verdict").textContent="ERROR";$("verdict").className="big bad";$("why").textContent=ERR;$("orders").style.display="none";return}
   if(!SIG)return;const s=SIG,live=pt.startsWith("LIVE"),f=(x,d=2)=>x==null||isNaN(x)?"–":(+x).toFixed(d);
   $("asof").textContent=(LOCKED?"🔒 Decision locked at "+LOCKED+" IST — use these strikes. ":"Computed "+new Date().toLocaleTimeString("en-GB",{timeZone:"Asia/Kolkata"})+" IST. ")+"BTC then "+s.spot.toFixed(0)+(s.candleAge>150?" · ⚠ price data "+s.candleAge+"s old":"");
-  $("verdict").textContent=s.go?(live?"TRADE":"WOULD TRADE"):"SKIP";$("verdict").className="big "+(s.go?"go":"no");$("why").textContent=s.why;
-  $("nums").innerHTML=[["Put −1,000 price (mid)",f(s.putMid,1)],["Call +1,000 price (mid)",f(s.callMid,1)],[`Put / call ratio (trade if >${RATIO} or <${(1/RATIO).toFixed(2)})`,f(s.ratio)],["ATM strike",s.atm],["Minutes to expiry",f(s.mins,0)]].map(r=>`<div class="row"><span>${r[0]}</span><b>${r[1]}</b></div>`).join("");
+  const src=s.src==="binance-down"?"Binance data not reachable":s.src==="binance-flow"?"Binance flow filter":"skew strategy";
+  $("verdict").textContent=s.go?(live?"TRADE":"WOULD TRADE"):"SKIP";$("verdict").className="big "+(s.go?"go":"no");
+  $("why").textContent=(s.go?"":"Reason: "+src+" — ")+s.why;
+  const fs=$("fstat"),fw=$("fwhy");
+  if(s.flowErr){fs.textContent="⚠ NOT REACHABLE";fs.className="bad";fw.textContent="Could not load Binance data ("+s.flowErr+"). C cannot be traded until this loads — tap Unlock & recompute to retry before 13:15. Skew signal on its own: "+(s.src==="binance-down"?"would have said TRADE":"no trade anyway")+"."}
+  else if(Math.abs(s.flow)>FLOWMAX){fs.textContent="✓ Reachable · BLOCKS trade";fs.className="warn";fw.textContent=`4h flow ${s.flow.toFixed(3)} (${s.flow>0?"buyers":"sellers"} dominant) is beyond the ±${FLOWMAX} limit.`}
+  else{fs.textContent="✓ Reachable · allows trade";fs.className="go";fw.textContent=`4h flow ${s.flow.toFixed(3)}, within the ±${FLOWMAX} limit.`}
+  $("nums").innerHTML=[["Put −1,000 price (mid)",f(s.putMid,1)],["Call +1,000 price (mid)",f(s.callMid,1)],[`Put / call ratio (trade if >${RATIO} or <${(1/RATIO).toFixed(2)})`,f(s.ratio)],[`Binance 4h taker flow (skip if beyond ±${FLOWMAX})`,s.flowErr?"unavailable":f(s.flow,3)],["ATM strike",s.atm],["Minutes to expiry",f(s.mins,0)]].map(r=>`<div class="row"><span>${r[0]}</span><b>${r[1]}</b></div>`).join("");
   $("orders").style.display=s.go?"block":"none";
   if(s.go){const n=lots(),legs=[["BUY",s.wingSym,s.wingAsk,"ask"],["SELL",s.shortSym,s.shortMid,"mid"]];
     $("legs").innerHTML=legs.map((l,i)=>`<div class="leg"><div class="n">${i+1}</div><div class="side ${l[0]==="BUY"?"buy":"sell"}">${l[0]}</div><div><div class="sym">${l[1]}</div><div class="mut">${n} lots · ~${f(l[2],1)} (${l[3]})</div></div><button class="copy" onclick="copy('${l[1]}')">Copy</button></div>`).join("");
